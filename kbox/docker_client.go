@@ -2,132 +2,254 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
 )
 
+// apiStartGrace gives the container process a moment to fail before kbox
+// declares success. It matches the CLI transport so both report the same
+// kinds of failures.
+const (
+	apiStartGrace = 300 * time.Millisecond
+	apiLogTimeout = 10 * time.Second
+)
+
+// KBoxClient is the Docker-compatible API transport. Podman serves the same
+// API on its service socket; the CLI transport in cli_client.go is used when
+// no API endpoint is available.
 type KBoxClient struct {
-	cli *client.Client
-	ctx context.Context
+	cli     *client.Client
+	ctx     context.Context
+	runtime RuntimeInfo
+	keep    bool
+	staged  map[string]string // container ID -> staged connection-file dir
 }
 
-func NewKBoxClient() (*KBoxClient, error) {
-	ctx := context.Background()
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+func newAPIClient(runtimeInfo RuntimeInfo) (*KBoxClient, error) {
+	// Docker keeps its usual environment handling (TLS, DOCKER_API_VERSION);
+	// the detected host is applied last. Podman only needs its version.
+	opts := []client.Opt{client.WithAPIVersionNegotiation()}
+	if runtimeInfo.Kind == RuntimeDocker {
+		opts = append(opts, client.FromEnv)
+	} else {
+		opts = append(opts, client.WithVersionFromEnv())
+	}
+	opts = append(opts, client.WithHost(runtimeInfo.Host))
+
+	cli, err := client.NewClientWithOpts(opts...)
 	if err != nil {
 		return nil, err
 	}
-	return &KBoxClient{cli: cli, ctx: ctx}, nil
+	return &KBoxClient{
+		cli:     cli,
+		ctx:     context.Background(),
+		runtime: runtimeInfo,
+		keep:    keepContainerRequested(),
+		staged:  make(map[string]string),
+	}, nil
+}
+
+// Runtime reports the engine and transport selected for this client.
+func (k *KBoxClient) Runtime() RuntimeInfo {
+	return k.runtime
+}
+
+func (k *KBoxClient) ping(ctx context.Context) error {
+	_, err := k.cli.Ping(ctx)
+	return err
 }
 
 func (k *KBoxClient) StopContainer(containerID string) error {
-	return k.cli.ContainerStop(k.ctx, containerID, container.StopOptions{})
+	err := k.cli.ContainerStop(k.ctx, containerID, container.StopOptions{})
+
+	if dir, ok := k.staged[containerID]; ok {
+		os.RemoveAll(dir)
+		delete(k.staged, containerID)
+	}
+	return err
 }
 
-
 func (k *KBoxClient) ConnectKBox(connectionFile string, dockerTag string, dockerRun []string) (string, error) {
-	// 1. Ensure connectionFile is an absolute path
-	absConnFile, err := filepath.Abs(connectionFile)
+	spec, err := prepareKernelContainer(connectionFile, dockerTag, dockerRun, k.portBindHost(), containerOptions{
+		StageConnectionFile: shouldStageConnectionFile(k.runtime.Kind),
+	})
 	if err != nil {
-		return "", fmt.Errorf("error resolving absolute path for connection file: %w", err)
+		return "", err
 	}
-	
-	
-	// Read and modify connection file
-	data, err := os.ReadFile(absConnFile)
-	if err != nil {
-		return "", fmt.Errorf("error reading connection file: %w", err)
-	}
-	
-	var config map[string]interface{}
-	if err := json.Unmarshal(data, &config); err != nil {
-		return "", fmt.Errorf("error parsing JSON: %w", err)
-	}
-	
-	// Helper function to append logs to kbox_debug.log
-	// logDebug := func(msg string) {
-	// 	f, err := os.OpenFile("kbox_debug.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	// 	if err == nil {
-	// 		defer f.Close()
-	// 		f.WriteString(msg + "\n")
-	// 	}
-	// }
-	
-	// Change host IP to 0.0.0.0 for port-forwarding (mac only)
-	config["ip"] = "0.0.0.0"
-	modifiedData, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("error marshaling JSON: %w", err)
-	}
-	
-	// logDebug(fmt.Sprintf("DEBUG: Modified config : %s", modifiedData))
-	// Update connection file directly to preserve inode for Docker mounts
-	if err := os.WriteFile(absConnFile, modifiedData,  0644); err != nil {
-		// logDebug(fmt.Sprintf("ERROR: while writing connection file to %s", absConnFile))
-		return "", fmt.Errorf("error writing connection file: %w", err)
-	}
-	
-	// logDebug("DEBUG: Connection file successfully updated to 0.0.0.0")
-	
-	// Extract ports and key
-	shellPort := fmt.Sprintf("%v", config["shell_port"])
-	iopubPort := fmt.Sprintf("%v", config["iopub_port"])
-	stdinPort := fmt.Sprintf("%v", config["stdin_port"])
-	hbPort := fmt.Sprintf("%v", config["hb_port"])
-	
-	// Handle missing key by using a fallback or the identity
-	key := fmt.Sprintf("%v", config["key"])
-	if key == "<nil>" {
-		// logDebug("Missing Key in connection file")
-		key = "kbox-kernel"
-	}
-	
-	containerName := "kernel-" + key
-	
-	// 2. Setup Port Bindings Correctly
-	portBinds := nat.PortMap{
-		nat.Port(shellPort + "/tcp"): []nat.PortBinding{{HostPort: shellPort}},
-		nat.Port(iopubPort + "/tcp"): []nat.PortBinding{{HostPort: iopubPort}},
-		nat.Port(stdinPort + "/tcp"): []nat.PortBinding{{HostPort: stdinPort}},
-		nat.Port(hbPort + "/tcp"):    []nat.PortBinding{{HostPort: hbPort}},
-	}
-	
-	cwd, _ := os.Getwd()
-	
-	// logDebug(fmt.Sprintf("docker Run : %s", dockerRun))
-	// 3. Create Container
+
 	resp, err := k.cli.ContainerCreate(k.ctx, &container.Config{
-		Image: dockerTag,
-		Cmd:   dockerRun,
-		// Cmd:   []string{"tail", "-f", "/dev/null"},
-		Tty:   true,
+		Image:      spec.Image,
+		Cmd:        spec.Command,
+		Tty:        true,
 		WorkingDir: "/kbox",
 	}, &container.HostConfig{
-		PortBindings: portBinds,
-		AutoRemove:   true,
+		PortBindings: spec.Ports,
+		AutoRemove:   !k.keep,
 		Binds: []string{
-			fmt.Sprintf("%s:/connection_file.json", absConnFile),
-			fmt.Sprintf("%s:/kbox", cwd),
+			fmt.Sprintf("%s:/connection_file.json", spec.ConnectionFile),
+			fmt.Sprintf("%s:/kbox", spec.WorkingDir),
 		},
-	}, nil, nil, containerName)
-	
-	// logDebug(fmt.Sprintf("Container Response : %s", resp))
+	}, nil, nil, spec.Name)
 	if err != nil {
-		// logDebug("Error while creating the container")
+		k.removeStaged(spec)
 		return "", fmt.Errorf("error creating container: %w", err)
 	}
-	
-	// 4. Start Container
+
 	if err := k.cli.ContainerStart(k.ctx, resp.ID, container.StartOptions{}); err != nil {
-		// logDebug(fmt.Sprintf("Error while starting the container : %s", err))
+		k.removeStaged(spec)
 		return "", fmt.Errorf("error starting container: %w", err)
 	}
-	
-	// logDebug("Successfully started the container and verified it is ready")
+
+	if err := k.verifyStarted(resp.ID); err != nil {
+		k.removeStaged(spec)
+		return "", err
+	}
+	if spec.StagedDir != "" {
+		k.staged[resp.ID] = spec.StagedDir
+	}
 	return resp.ID, nil
+}
+
+func (k *KBoxClient) removeStaged(spec *kernelContainer) {
+	if spec.StagedDir != "" {
+		os.RemoveAll(spec.StagedDir)
+	}
+}
+
+// verifyStarted catches a container that exits right after the start request
+// returns. Without this, a missing kernel executable, an unreadable connection
+// file or an incompatible image looks like a successful kernel start, and with
+// AutoRemove the evidence disappears immediately.
+func (k *KBoxClient) verifyStarted(id string) error {
+	time.Sleep(apiStartGrace)
+
+	info, err := k.cli.ContainerInspect(k.ctx, id)
+	if err != nil {
+		if !isMissingContainer(err) {
+			// Do not fail a kernel start over an inspect problem unrelated to
+			// the container's state.
+			return nil
+		}
+		return k.startFailure(id, "", "")
+	}
+
+	if info.State != nil && info.State.Running {
+		return nil
+	}
+
+	exitCode := ""
+	if info.State != nil {
+		exitCode = strconv.Itoa(info.State.ExitCode)
+	}
+	return k.startFailure(id, exitCode, k.logs(id))
+}
+
+func (k *KBoxClient) startFailure(id string, exitCode string, logs string) error {
+	detail := ""
+	if exitCode != "" {
+		detail = " (exit code " + exitCode + ")"
+	}
+
+	engine := engineBinaryName(k.runtime.Kind)
+	var hint string
+	if k.keep {
+		hint = fmt.Sprintf("inspect it with `%s logs %s`, then remove it with `%s rm -f %s`", engine, id, engine, id)
+	} else {
+		hint = fmt.Sprintf("the container may already be removed; retry with %s=1 to keep it, then run `%s logs %s`", envKeepContainer, engine, id)
+	}
+
+	extra := ""
+	for _, failureHint := range containerFailureHints(logs) {
+		extra += "\nhint: " + failureHint
+	}
+
+	if logs != "" {
+		return fmt.Errorf("container %s exited immediately after start%s:\n%s\n%s%s", id, detail, logs, hint, extra)
+	}
+	return fmt.Errorf("container %s exited immediately after start%s\n%s%s", id, detail, hint, extra)
+}
+
+func (k *KBoxClient) logs(id string) string {
+	ctx, cancel := context.WithTimeout(k.ctx, apiLogTimeout)
+	defer cancel()
+
+	reader, err := k.cli.ContainerLogs(ctx, id, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Tail:       "20",
+	})
+	if err != nil {
+		return ""
+	}
+	defer reader.Close()
+
+	// Tty is set on the container, so the stream is not multiplexed.
+	data, err := io.ReadAll(io.LimitReader(reader, 64*1024))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// kernelPortKeys lists the ZMQ ports declared in a Jupyter connection file.
+// control_port is required for the frontend's control channel; without it the
+// kernel starts but requests such as shutdown/interrupt cannot reach it.
+var kernelPortKeys = []string{"shell_port", "iopub_port", "stdin_port", "hb_port", "control_port"}
+
+// buildPortBindings publishes every kernel port on hostIP, keeping the same
+// port number inside and outside the container. Missing optional ports are
+// skipped; missing mandatory ports are reported instead of producing a kernel
+// that silently cannot communicate.
+func buildPortBindings(config map[string]interface{}, hostIP string) (nat.PortMap, error) {
+	binds := make(nat.PortMap, len(kernelPortKeys))
+	for _, key := range kernelPortKeys {
+		raw, ok := config[key]
+		if !ok || raw == nil {
+			if key == "control_port" {
+				// Older or hand-written connection files may omit it.
+				continue
+			}
+			return nil, fmt.Errorf("connection file is missing %q", key)
+		}
+
+		port := fmt.Sprintf("%v", raw)
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("invalid %q value %q in connection file", key, port)
+		}
+
+		binds[nat.Port(port+"/tcp")] = []nat.PortBinding{{
+			HostIP:   hostIP,
+			HostPort: port,
+		}}
+	}
+	return binds, nil
+}
+
+// portBindHost selects the host interface used to publish kernel ports.
+// Docker Desktop runs the daemon inside a VM and only forwards ports that are
+// published on 0.0.0.0, so loopback-only bindings break macOS (and Docker
+// Desktop on Linux). Native Linux daemons can use loopback, keeping kernels
+// off the network. KBOX_PORT_BIND_HOST overrides the choice when needed.
+func (k *KBoxClient) portBindHost() string {
+	if host := os.Getenv("KBOX_PORT_BIND_HOST"); host != "" {
+		return host
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return "0.0.0.0"
+	}
+	if info, err := k.cli.Info(k.ctx); err == nil &&
+		strings.Contains(info.OperatingSystem, "Docker Desktop") {
+		return "0.0.0.0"
+	}
+	return "127.0.0.1"
 }
