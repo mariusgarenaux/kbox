@@ -21,6 +21,25 @@ cd kbox/kbox
 go build -o kbox .
 ```
 
+To build the release binaries for all supported platforms, run this from the repository root:
+
+```bash
+cd kbox
+VERSION=v0.1.0
+mkdir -p ../dist
+for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+  os="${target%/*}"
+  arch="${target#*/}"
+  ext=""
+  [ "$os" = "windows" ] && ext=".exe"
+  CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+    -trimpath -ldflags "-s -w -X main.version=$VERSION" \
+    -o "../dist/kbox-$os-$arch$ext" .
+done
+```
+
+This writes the standalone binaries to `dist/` (for example `dist/kbox-linux-amd64` and `dist/kbox-windows-amd64.exe`). The version passed with `-X main.version` is the one reported by `kbox doctor`.
+
 ### 2. Container Runtime (Docker or Podman)
 KBox can reach the engine in two ways, selected with `KBOX_TRANSPORT`:
 
@@ -103,6 +122,8 @@ Pass `--runner` to pin the engine for that kernel. The choice is written as `KBO
 ```bash
 ./kbox install --runner podman my-python-env:latest python3 kbox-py3.13
 ```
+
+When installing from an existing kernelspec directory, any environment variables defined in the original `kernel.json` are preserved in the newly created `kernel.json` (the one which calls KBox). If `--runner` is specified, it sets or overrides `KBOX_RUNTIME` in that environment.
 
 > This will create a kernelspec that, when the kernel is started, will start the my-python-env:latest docker container. Inside this container, a ipython kernel will be started, with ZMQ ports forwarded outside of the container, towards the jupyter frontend that started the kernel.
 

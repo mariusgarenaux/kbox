@@ -232,10 +232,22 @@ func main() {
 			"display_name": displayName,
 			"language":     language,
 		}
+
+		env := map[string]string{}
+		if sourceKernelspec != nil {
+			if srcEnv, ok := sourceKernelspec["env"].(map[string]interface{}); ok {
+				for k, v := range srcEnv {
+					env[k] = fmt.Sprintf("%v", v)
+				}
+			}
+		}
 		if opts.Runner != "" {
 			// Pin the engine for this kernel, so Jupyter does not depend on
 			// the environment it was started from.
-			newKernelspec["env"] = map[string]string{"KBOX_RUNTIME": opts.Runner}
+			env["KBOX_RUNTIME"] = opts.Runner
+		}
+		if len(env) > 0 {
+			newKernelspec["env"] = env
 		}
 
 		kernelspecData, err := json.MarshalIndent(newKernelspec, "", "  ")
