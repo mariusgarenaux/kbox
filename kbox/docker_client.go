@@ -91,6 +91,7 @@ func (k *KBoxClient) ConnectKBox(connectionFile string, dockerTag string, docker
 		Cmd:        spec.Command,
 		Tty:        true,
 		WorkingDir: "/kbox",
+		Env:        spec.Env,
 	}, &container.HostConfig{
 		PortBindings: spec.Ports,
 		AutoRemove:   !k.keep,

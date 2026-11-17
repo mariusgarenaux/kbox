@@ -123,7 +123,7 @@ Pass `--runner` to pin the engine for that kernel. The choice is written as `KBO
 ./kbox install --runner podman my-python-env:latest python3 kbox-py3.13
 ```
 
-When installing from an existing kernelspec directory, any environment variables defined in the original `kernel.json` are preserved in the newly created `kernel.json` (the one which calls KBox). If `--runner` is specified, it sets or overrides `KBOX_RUNTIME` in that environment.
+When installing from an existing kernelspec directory, any environment variables defined in the original `kernel.json` are preserved in the newly created `kernel.json` (the one which calls KBox) and forwarded into the container by both the API and CLI transports. Variables whose names start with `KBOX_` are treated as KBox configuration and are not forwarded. If `--runner` is specified, it sets or overrides `KBOX_RUNTIME` in that environment.
 
 > This will create a kernelspec that, when the kernel is started, will start the my-python-env:latest docker container. Inside this container, a ipython kernel will be started, with ZMQ ports forwarded outside of the container, towards the jupyter frontend that started the kernel.
 
@@ -156,6 +156,9 @@ Once installed, simply select the `kbox-` kernel from your Jupyter dropdown. KBo
 
 ### Kernel Network Exposure
 On native Linux, KBox publishes the kernel's ZMQ ports on `127.0.0.1` only, so the kernel is not reachable from other machines. On macOS, Windows, and Docker Desktop (including Docker Desktop for Linux) the ports are published on `0.0.0.0`, because the Docker VM only forwards ports bound that way. Set `KBOX_PORT_BIND_HOST` to override the bind address, e.g. `KBOX_PORT_BIND_HOST=0.0.0.0` to reach a Linux kernel from another host.
+
+### Non-root container users
+KBox rewrites the Jupyter connection file with mode `0644` before mounting it as `/connection_file.json`, so images that run as a non-root user with a different UID (or through rootless Podman's UID mapping) can read it. The file stays in Jupyter's runtime directory, which is normally accessible only by your user.
 
 ### Quick Test
 You can test the installation via the terminal:

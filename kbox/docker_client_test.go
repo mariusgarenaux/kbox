@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -107,6 +108,45 @@ func newTestAPIClient(t *testing.T, handler http.HandlerFunc) *KBoxClient {
 		ctx:     context.Background(),
 		runtime: RuntimeInfo{Kind: RuntimePodman},
 		staged:  make(map[string]string),
+	}
+}
+
+func TestAPIConnectKBoxForwardsEnv(t *testing.T) {
+	t.Setenv("KBOX_PORT_BIND_HOST", "127.0.0.1")
+	t.Setenv(envForward, `["FOO"]`)
+	t.Setenv("FOO", "bar")
+
+	envCh := make(chan []string, 1)
+	k := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/create"):
+			var req struct {
+				Env []string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("cannot decode container config: %v", err)
+			}
+			envCh <- req.Env
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"Id":"abc123"}`)
+		case strings.HasSuffix(r.URL.Path, "/containers/abc123/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/containers/abc123/json"):
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"State":{"Running":true,"ExitCode":0}}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+
+	if _, err := k.ConnectKBox(writeConnectionFile(t, t.TempDir()), "my-image:latest", []string{"python"}); err != nil {
+		t.Fatalf("ConnectKBox returned error: %v", err)
+	}
+	containerEnv := <-envCh
+	if len(containerEnv) != 1 || containerEnv[0] != "FOO=bar" {
+		t.Fatalf("container did not receive the forwarded environment: %v", containerEnv)
 	}
 }
 

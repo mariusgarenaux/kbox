@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -66,4 +68,48 @@ func parseInstallArgs(args []string) (installOptions, error) {
 		opts.KernelName = positional[2]
 	}
 	return opts, nil
+}
+
+// kernelSpecEnv builds the env block of the generated kernel.json.
+//
+// Variables from the source kernelspec are kept for kbox itself, and the
+// non-KBOX ones are also listed in KBOX_FORWARD_ENV so `kbox start` can pass
+// exactly those into the container. KBOX_* variables are configuration for
+// kbox and are deliberately not forwarded.
+func kernelSpecEnv(source map[string]interface{}, runner string) map[string]string {
+	env := map[string]string{}
+	var forward []string
+
+	if source != nil {
+		if srcEnv, ok := source["env"].(map[string]interface{}); ok {
+			for key, raw := range srcEnv {
+				if key == "" {
+					continue
+				}
+				env[key] = fmt.Sprintf("%v", raw)
+				if !isKBoxEnv(key) {
+					forward = append(forward, key)
+				}
+			}
+		}
+	}
+
+	// A source kernelspec must not be able to define its own forwarding list.
+	delete(env, envForward)
+
+	if runner != "" {
+		// Pin the engine for this kernel, so Jupyter does not depend on
+		// the environment it was started from.
+		env["KBOX_RUNTIME"] = runner
+	}
+
+	if len(forward) > 0 {
+		sort.Strings(forward)
+		listed, err := json.Marshal(forward)
+		if err == nil {
+			env[envForward] = string(listed)
+		}
+	}
+
+	return env
 }

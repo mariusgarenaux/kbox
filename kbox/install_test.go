@@ -1,6 +1,53 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestKernelSpecEnv(t *testing.T) {
+	source := map[string]interface{}{
+		"env": map[string]interface{}{
+			"FOO":            "bar",
+			"EMPTY":          "",
+			"KBOX_TRANSPORT": "cli",
+			envForward:       `["INJECTED"]`,
+		},
+	}
+
+	env := kernelSpecEnv(source, "podman")
+
+	if env["FOO"] != "bar" || env["EMPTY"] != "" {
+		t.Fatalf("source variables were not preserved: %+v", env)
+	}
+	if env["KBOX_TRANSPORT"] != "cli" {
+		t.Fatalf("KBOX_* variables should stay available to kbox: %+v", env)
+	}
+	if env["KBOX_RUNTIME"] != "podman" {
+		t.Fatalf("runner was not pinned: %+v", env)
+	}
+
+	var forwarded []string
+	if err := json.Unmarshal([]byte(env[envForward]), &forwarded); err != nil {
+		t.Fatalf("%s is not valid JSON: %v", envForward, err)
+	}
+	want := []string{"EMPTY", "FOO"}
+	if len(forwarded) != len(want) {
+		t.Fatalf("unexpected forwarded variables: %v", forwarded)
+	}
+	for i := range want {
+		if forwarded[i] != want[i] {
+			t.Fatalf("unexpected forwarded variables: %v", forwarded)
+		}
+	}
+}
+
+func TestKernelSpecEnvWithoutSourceEnv(t *testing.T) {
+	env := kernelSpecEnv(nil, "")
+	if len(env) != 0 {
+		t.Fatalf("expected an empty env block, got %+v", env)
+	}
+}
 
 func TestParseInstallArgs(t *testing.T) {
 	t.Run("image and kernel", func(t *testing.T) {

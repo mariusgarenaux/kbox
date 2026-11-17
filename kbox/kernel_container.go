@@ -5,10 +5,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/docker/go-connections/nat"
 )
+
+// envForward lists the variables taken from the original kernel.json that must
+// be passed into the container. It is written by `kbox install` so `kbox start`
+// does not have to guess which host variables the user wanted.
+const envForward = "KBOX_FORWARD_ENV"
 
 // kernelContainer is the engine-neutral description of a kernel container.
 // Both the API and CLI transports build from this.
@@ -19,6 +25,7 @@ type kernelContainer struct {
 	Command        []string
 	WorkingDir     string
 	Ports          nat.PortMap
+	Env            []string // KEY=VALUE pairs forwarded into the container
 
 	// StagedDir is set when the connection file was copied into a directory
 	// that the container engine can see. It is removed when the container
@@ -48,6 +55,11 @@ func prepareKernelContainer(connectionFile string, image string, command []strin
 		return nil, fmt.Errorf("error resolving absolute path for connection file: %w", err)
 	}
 
+	env, err := forwardedContainerEnv(os.Getenv, os.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
+
 	data, err := os.ReadFile(absConnFile)
 	if err != nil {
 		return nil, fmt.Errorf("error reading connection file: %w", err)
@@ -73,7 +85,7 @@ func prepareKernelContainer(connectionFile string, image string, command []strin
 		if err != nil {
 			return nil, err
 		}
-	} else if err := os.WriteFile(absConnFile, modifiedData, 0644); err != nil {
+	} else if err := writeContainerConnectionFile(absConnFile, modifiedData); err != nil {
 		// Update in place when possible: the container mount points directly
 		// at the file Jupyter created.
 		return nil, fmt.Errorf("error writing connection file: %w", err)
@@ -108,8 +120,61 @@ func prepareKernelContainer(connectionFile string, image string, command []strin
 		Command:        command,
 		WorkingDir:     cwd,
 		Ports:          ports,
+		Env:            env,
 		StagedDir:      stagedDir,
 	}, nil
+}
+
+// isKBoxEnv reports whether a variable configures kbox itself. Those variables
+// must stay on the host: forwarding them could change the engine or transport
+// seen by the kernel process inside the container.
+func isKBoxEnv(key string) bool {
+	return strings.HasPrefix(key, "KBOX_")
+}
+
+// forwardedContainerEnv turns KBOX_FORWARD_ENV, the list written by
+// `kbox install`, into KEY=VALUE pairs for the container. Only variables
+// explicitly listed there are forwarded, so the ambient environment of the
+// Jupyter process does not leak into the image. Missing variables are skipped.
+func forwardedContainerEnv(getenv func(string) string, lookupEnv func(string) (string, bool)) ([]string, error) {
+	raw := strings.TrimSpace(getenv(envForward))
+	if raw == "" {
+		return nil, nil
+	}
+
+	var keys []string
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		return nil, fmt.Errorf("invalid %s (expected a JSON array of environment variable names): %w", envForward, err)
+	}
+
+	env := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key == "" || strings.ContainsAny(key, "=\x00") || isKBoxEnv(key) {
+			continue
+		}
+		value, ok := lookupEnv(key)
+		if !ok {
+			continue
+		}
+		env = append(env, key+"="+value)
+	}
+	sort.Strings(env)
+	return env, nil
+}
+
+// writeContainerConnectionFile writes the container-ready connection file and widens
+// its mode so a container process running as another UID can read it.
+//
+// os.WriteFile keeps the mode of an existing file and applies the umask to a
+// new one. Jupyter usually creates the connection file as 0600, and a strict
+// umask can leave even a new 0644 file unreadable by the image's user, which
+// produces a PermissionError on /connection_file.json. chmod after writing
+// makes the result independent of both.
+func writeContainerConnectionFile(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0644)
 }
 
 // stageConnectionFile writes the container-ready connection file under the
@@ -135,9 +200,7 @@ func stageConnectionFile(data []byte) (file string, dir string, err error) {
 	}
 
 	file = filepath.Join(dir, "connection.json")
-	// 0644 matches the in-place rewrite: the container user may not map to the
-	// host UID on a rootless Podman machine.
-	if err := os.WriteFile(file, data, 0644); err != nil {
+	if err := writeContainerConnectionFile(file, data); err != nil {
 		os.RemoveAll(dir)
 		return "", "", fmt.Errorf("error staging connection file: %w", err)
 	}

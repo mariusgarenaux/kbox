@@ -18,6 +18,7 @@ func TestBuildCLIRunArgs(t *testing.T) {
 		Image:          "my-image:latest",
 		Command:        []string{"python", "-m", "ipykernel_launcher", "-f", "/connection_file.json"},
 		WorkingDir:     "/home/me/project",
+		Env:            []string{"FOO=bar", "EMPTY="},
 		Ports: nat.PortMap{
 			"50001/tcp": {{HostIP: "127.0.0.1", HostPort: "50001"}},
 			"50002/tcp": {{HostIP: "127.0.0.1", HostPort: "50002"}},
@@ -36,6 +37,8 @@ func TestBuildCLIRunArgs(t *testing.T) {
 		"-w /kbox",
 		"-v /tmp/kernel.json:/connection_file.json",
 		"-v /home/me/project:/kbox",
+		"-e FOO=bar",
+		"-e EMPTY=",
 		"-p 127.0.0.1:50001:50001/tcp",
 		"-p 127.0.0.1:50002:50002/tcp",
 		"-p 127.0.0.1:50003:50003/tcp",

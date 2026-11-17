@@ -340,6 +340,9 @@ func buildCLIRunArgs(spec *kernelContainer, keep bool) []string {
 		"-v", spec.ConnectionFile+":/connection_file.json",
 		"-v", spec.WorkingDir+":/kbox",
 	)
+	for _, entry := range spec.Env {
+		args = append(args, "-e", entry)
+	}
 	for _, port := range sortedPorts(spec.Ports) {
 		for _, binding := range spec.Ports[port] {
 			args = append(args, "-p", formatPortBinding(port, binding))

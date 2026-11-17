@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -74,6 +75,16 @@ func TestPrepareKernelContainerStagesConnectionFile(t *testing.T) {
 		t.Fatalf("staged connection file should bind 0.0.0.0, got %v", stagedConfig["ip"])
 	}
 
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(spec.ConnectionFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0004 == 0 {
+			t.Fatalf("staged connection file must be readable by another UID, got mode %v", info.Mode().Perm())
+		}
+	}
+
 	// The file Jupyter owns keeps its original content when staging.
 	untouched, err := os.ReadFile(original)
 	if err != nil {
@@ -109,6 +120,73 @@ func TestPrepareKernelContainerRewritesInPlace(t *testing.T) {
 	}
 	if config["ip"] != "0.0.0.0" {
 		t.Fatalf("expected ip 0.0.0.0, got %v", config["ip"])
+	}
+}
+
+func TestPrepareKernelContainerMakesConnectionFileReadable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix file modes")
+	}
+
+	path := writeConnectionFile(t, t.TempDir())
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := prepareKernelContainer(path, "my-image:latest", []string{"python"}, "127.0.0.1", containerOptions{}); err != nil {
+		t.Fatalf("prepareKernelContainer returned error: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0004 == 0 {
+		t.Fatalf("connection file must be readable by a different container UID, got mode %v", info.Mode().Perm())
+	}
+}
+
+func TestForwardedContainerEnv(t *testing.T) {
+	t.Setenv(envForward, `["FOO","EMPTY","MISSING","KBOX_RUNTIME","BAD=KEY"]`)
+	t.Setenv("FOO", "bar")
+	t.Setenv("EMPTY", "")
+	t.Setenv("KBOX_RUNTIME", "podman")
+	t.Setenv("BAD", "ignored")
+
+	env, err := forwardedContainerEnv(os.Getenv, os.LookupEnv)
+	if err != nil {
+		t.Fatalf("forwardedContainerEnv returned error: %v", err)
+	}
+
+	want := []string{"EMPTY=", "FOO=bar"}
+	if len(env) != len(want) {
+		t.Fatalf("unexpected environment: %v", env)
+	}
+	for i := range want {
+		if env[i] != want[i] {
+			t.Fatalf("unexpected environment: %v", env)
+		}
+	}
+}
+
+func TestForwardedContainerEnvInvalidMarker(t *testing.T) {
+	t.Setenv(envForward, "not-json")
+
+	if _, err := forwardedContainerEnv(os.Getenv, os.LookupEnv); err == nil {
+		t.Fatal("expected an error for an invalid marker")
+	}
+}
+
+func TestPrepareKernelContainerForwardsEnv(t *testing.T) {
+	t.Setenv(envForward, `["FOO"]`)
+	t.Setenv("FOO", "bar")
+
+	spec, err := prepareKernelContainer(writeConnectionFile(t, t.TempDir()), "my-image:latest", []string{"python"}, "127.0.0.1", containerOptions{})
+	if err != nil {
+		t.Fatalf("prepareKernelContainer returned error: %v", err)
+	}
+	if len(spec.Env) != 1 || spec.Env[0] != "FOO=bar" {
+		t.Fatalf("unexpected container environment: %v", spec.Env)
 	}
 }
 
