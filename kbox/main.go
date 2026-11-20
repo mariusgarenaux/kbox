@@ -20,22 +20,59 @@ func printUsage() {
 	fmt.Println("\nUsage:")
 	fmt.Println("  kbox <command> [arguments]")
 	fmt.Println("\nCommands:")
-	fmt.Println("  start   - Setup and start a kernel container (requires connection_file and tag)")
+	fmt.Println("  run     - Setup and start a kernel container (alias: start)")
 	fmt.Println("  install - Create a Jupyter kernelspec for a Docker or Podman image from a built-in name or kernelspec directory")
 	fmt.Println("  list    - List all built-in kernels available for installation")
 	fmt.Println("  doctor  - Diagnose the container runtime, Podman machine and mounts")
 	fmt.Println("\nExample:")
-	fmt.Println("  kbox start ./kernel-connection.json my-image:latest --argv python -m ipykernel_launcher -f /connection_file.json")
-	fmt.Println("  kbox install [--runner docker|podman] my-image:latest python3 [new_kernel_name]")
-	fmt.Println("  kbox install [--runner docker|podman] my-image:latest /path/to/kernelspec [new_kernel_name]")
+	fmt.Println("  kbox run -v /data:/data -e FOO=bar ./kernel-connection.json my-image:latest --argv python -m ipykernel_launcher -f /connection_file.json")
+	fmt.Println("  Run `kbox run --help` for all run options.")
+	fmt.Println("  kbox install [run flags] my-image:latest python3 [new_kernel_name]")
+	fmt.Println("  kbox install [run flags] my-image:latest /path/to/kernelspec [new_kernel_name]")
+	fmt.Println("  Run `kbox install --help` for all install options.")
 	fmt.Println("  kbox list")
-	fmt.Println("\nEnvironment:")
+	fmt.Println("\nEnvironment (fallback when a flag is not given):")
 	fmt.Println("  DOCKER_HOST / CONTAINER_HOST  Container runtime endpoint")
 	fmt.Println("  KBOX_RUNTIME                  docker, podman or auto (default: auto)")
 	fmt.Println("  KBOX_TRANSPORT                auto, api or cli (default: auto)")
 	fmt.Println("  KBOX_PODMAN_BIN / KBOX_DOCKER_BIN  CLI executable override")
 	fmt.Println("  KBOX_KEEP_CONTAINER           Keep a failed CLI container for inspection")
 	fmt.Println("  KBOX_PORT_BIND_HOST           Host IP used to publish kernel ports")
+	fmt.Println("  KBOX_CONTAINER_WORKDIR        Kernel process directory in the container (default: /kbox)")
+}
+
+func printRunUsage() {
+	fmt.Println("Usage:")
+	fmt.Println("  kbox run [OPTIONS] <connection_file> <image> --argv <kernel command...>")
+	fmt.Println("  (`kbox start` is kept as an alias for existing kernelspecs.)")
+	fmt.Println("\nOptions (flags take precedence over the KBOX_* environment fallback):")
+	fmt.Println("  -v, --volume <host:container[:opts]>   Bind mount (repeatable)")
+	fmt.Println("  -e, --env <KEY[=VALUE]>                Container environment (repeatable)")
+	fmt.Println("  -w, --workdir <path>                   Container working directory")
+	fmt.Println("      --name <name>                      Container name")
+	fmt.Println("      --rm / --no-rm                     Auto-remove the container (default: --rm)")
+	fmt.Println("      --runtime <docker|podman|auto>      Container engine")
+	fmt.Println("      --transport <auto|api|cli>          How to reach the engine")
+	fmt.Println("      --argv, --cmd, --                  Everything after this is the kernel command")
+	fmt.Println("  -h, --help                             Show this help")
+	fmt.Println("\nExample:")
+	fmt.Println("  kbox run -v /data:/data:ro -e API_KEY ./kernel-connection.json my-image:latest --argv python -m ipykernel_launcher -f /connection_file.json")
+}
+
+func printInstallUsage() {
+	fmt.Println("Usage:")
+	fmt.Println("  kbox install [OPTIONS] <image> <built_in_name|kernelspec_dir> [new_kernel_name]")
+	fmt.Println("\nOptions (forwarded into the generated kernel.json argv):")
+	fmt.Println("  -v, --volume <host:container[:opts]>   Bind mount (repeatable)")
+	fmt.Println("  -e, --env <KEY[=VALUE]>                Container environment (repeatable)")
+	fmt.Println("  -w, --workdir <path>                   Container working directory")
+	fmt.Println("      --name <name>                      Container name")
+	fmt.Println("      --rm / --no-rm                     Auto-remove the container")
+	fmt.Println("      --runner, --runtime <docker|podman|auto>  Container engine")
+	fmt.Println("      --transport <auto|api|cli>          How to reach the engine")
+	fmt.Println("  -h, --help                             Show this help")
+	fmt.Println("\nExample:")
+	fmt.Println("  kbox install -v /data:/data:ro -e API_KEY --runtime podman my-image:latest python3 kbox-python3")
 }
 
 type BuiltInKernel struct {
@@ -75,48 +112,35 @@ func main() {
 
 	cmd := os.Args[1]
 
-	if cmd == "start" {
-		if len(os.Args) < 5 {
-			fmt.Println("Error: 'start' requires connection_file, docker_tag and --argv")
-			fmt.Println("Usage: kbox start <connection_file> <docker_tag> --argv <docker_run_cmd...>")
-			os.Exit(1)
+	if cmd == "run" || cmd == "start" {
+		opts, err := parseStartArgs(os.Args[2:])
+		if err == errHelpRequested {
+			printRunUsage()
+			return
 		}
-		connFile := os.Args[2]
-		tag := os.Args[3]
-
-		// Find the index of the --argv flag
-		argvIdx := -1
-		for i := 4; i < len(os.Args); i++ {
-			if os.Args[i] == "--argv" {
-				argvIdx = i
-				break
-			}
-		}
-
-		if argvIdx == -1 {
-			fmt.Println("Error: '--argv' flag is required")
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			printRunUsage()
 			os.Exit(1)
 		}
 
-		if argvIdx+1 >= len(os.Args) {
-			fmt.Println("Error: '--argv' requires at least one argument")
-			os.Exit(1)
-		}
-
-		// Load all parameters after --argv into a list of strings
-		dockerRunCmd := os.Args[argvIdx+1:]
-
-		client, err := NewKernelClient()
+		client, err := NewKernelClientWith(clientOptions{
+			Runtime:   opts.Runtime,
+			Transport: opts.Transport,
+		})
 		if err != nil {
 			fmt.Printf("Error connecting to container runtime: %v\n", err)
 			os.Exit(1)
 		}
 		runtimeInfo := client.Runtime()
 
-		containerID, err := client.ConnectKBox(connFile, tag, dockerRunCmd)
+		containerID, err := client.ConnectKBoxWith(opts.startRequest)
 		if err != nil {
 			fmt.Printf("Error during connection setup: %v\n", err)
 			os.Exit(1)
+		}
+		for _, mount := range client.DirectoryMounts() {
+			fmt.Printf("Directory %s is forwarded to %s in the container.\n", mount.Host, mount.Container)
 		}
 		fmt.Printf("Container %s started (%s via %s). Waiting for shutdown signal...\n", containerID, runtimeInfo.Kind, runtimeInfo.Transport)
 
@@ -133,12 +157,12 @@ func main() {
 	} else if cmd == "install" {
 		opts, err := parseInstallArgs(os.Args[2:])
 		if err == errHelpRequested {
-			printUsage()
+			printInstallUsage()
 			return
 		}
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)
-			fmt.Println("Usage: kbox install [--runner docker|podman] <image> <built_in_name|path_to_kernelspec_dir> [new_kernel_name]")
+			printInstallUsage()
 			os.Exit(1)
 		}
 		tag := opts.Tag
@@ -159,7 +183,7 @@ func main() {
 			// If not a built-in name, it must be a path
 			if !filepath.IsAbs(kernelInput) && !strings.Contains(kernelInput, "/") {
 				fmt.Println("Error: 'install' requires a known built-in kernel name or a path to a kernelspec directory")
-				fmt.Println("Usage: kbox install [--runner docker|podman] <image> <built_in_name|path_to_kernelspec_dir> [new_kernel_name]")
+				printInstallUsage()
 				os.Exit(1)
 			}
 
@@ -194,30 +218,14 @@ func main() {
 			os.Exit(1)
 		}
 
-		// Default argv if no source kernel was found
-		argv := []string{execPath, "start", "{connection_file}", tag, "--argv", "python", "-m", "ipykernel_launcher", "-f", "/connection_file.json"}
+		// Default kernel command if no source kernel was found.
+		kernelCmd := []string{"python", "-m", "ipykernel_launcher", "-f", "/connection_file.json"}
 		displayName := fmt.Sprintf("KBox - %s", kernelName)
 		language := "python"
 
-		// If we found a source kernel, wrap its argv instead
 		if sourceKernelspec != nil {
-			if srcArgv, ok := sourceKernelspec["argv"].([]interface{}); ok {
-				// Convert []interface{} to []string and replace {connection_file} with /connection_file.json
-				wrappedArgv := []string{execPath, "start", "{connection_file}", tag, "--argv"}
-				for _, a := range srcArgv {
-					val := fmt.Sprintf("%v", a)
-					val = strings.ReplaceAll(val, "{connection_file}", "/connection_file.json")
-					wrappedArgv = append(wrappedArgv, val)
-				}
-				argv = wrappedArgv
-			} else if srcArgv, ok := sourceKernelspec["argv"].([]string); ok {
-				// Handle case where it's already a string slice (from built-in)
-				wrappedArgv := []string{execPath, "start", "{connection_file}", tag, "--argv"}
-				for _, a := range srcArgv {
-					val := strings.ReplaceAll(a, "{connection_file}", "/connection_file.json")
-					wrappedArgv = append(wrappedArgv, val)
-				}
-				argv = wrappedArgv
+			if srcArgv, ok := stringSlice(sourceKernelspec["argv"]); ok && len(srcArgv) > 0 {
+				kernelCmd = srcArgv
 			}
 			if dn, ok := sourceKernelspec["display_name"].(string); ok {
 				displayName = fmt.Sprintf("KBox - %s", dn)
@@ -226,6 +234,13 @@ func main() {
 				language = lang
 			}
 		}
+
+		flags, err := installStartFlags(opts, sourceKernelEnv(sourceKernelspec))
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+		argv := wrapperArgv(execPath, tag, flags, kernelCmd)
 
 		newKernelspec := map[string]interface{}{
 			"argv":         argv,

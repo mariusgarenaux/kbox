@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -28,12 +29,26 @@ const (
 // KernelClient starts and stops kernel containers regardless of transport.
 type KernelClient interface {
 	Runtime() RuntimeInfo
+	// ConnectKBox is the legacy entry point using only KBOX_* configuration.
 	ConnectKBox(connectionFile string, image string, command []string) (string, error)
+	// ConnectKBoxWith honours the flags parsed from `kbox run`.
+	ConnectKBoxWith(req startRequest) (string, error)
 	StopContainer(containerID string) error
+	DirectoryMounts() []directoryMount
+}
+
+// clientOptions carries the host-side flags that override KBOX_* variables.
+type clientOptions struct {
+	Runtime   string
+	Transport string
 }
 
 func parseTransport() (TransportKind, error) {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv(envTransport)))
+	return parseTransportWith(os.Getenv)
+}
+
+func parseTransportWith(getenv func(string) string) (TransportKind, error) {
+	raw := strings.ToLower(strings.TrimSpace(getenv(envTransport)))
 	if raw == "" {
 		return TransportAuto, nil
 	}
@@ -52,12 +67,18 @@ func parseTransport() (TransportKind, error) {
 //   - auto: prefer the API; for Podman, fall back to the podman CLI when no
 //     API endpoint answers.
 func NewKernelClient() (KernelClient, error) {
-	transport, err := parseTransport()
+	return NewKernelClientWith(clientOptions{})
+}
+
+func NewKernelClientWith(opts clientOptions) (KernelClient, error) {
+	getenv := envWithOverrides(opts)
+
+	transport, err := parseTransportWith(getenv)
 	if err != nil {
 		return nil, err
 	}
 
-	requested, err := requestedRuntimeKind()
+	requested, err := requestedRuntimeWith(getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +87,9 @@ func NewKernelClient() (KernelClient, error) {
 		return newCLIClientForRequested(requested)
 	}
 
-	return selectKernelClient(transport, requested, connectAPI, newPodmanCLIClient)
+	return selectKernelClient(transport, requested, func() (*KBoxClient, RuntimeInfo, error) {
+		return connectAPIWith(getenv)
+	}, newPodmanCLIClient)
 }
 
 // selectKernelClient is split out so the fallback rules can be tested without
@@ -110,7 +133,11 @@ func selectKernelClient(
 // connectAPI detects an endpoint, builds the Docker-compatible client and
 // verifies that the service actually answers.
 func connectAPI() (*KBoxClient, RuntimeInfo, error) {
-	info, err := detectRuntime()
+	return connectAPIWith(os.Getenv)
+}
+
+func connectAPIWith(getenv func(string) string) (*KBoxClient, RuntimeInfo, error) {
+	info, err := detectRuntimeWith(getenv, hostExists, runtime.GOOS, os.Getuid(), machineAPISocketCandidates()...)
 	if err != nil {
 		return nil, info, err
 	}

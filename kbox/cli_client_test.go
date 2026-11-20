@@ -13,12 +13,13 @@ import (
 
 func TestBuildCLIRunArgs(t *testing.T) {
 	spec := &kernelContainer{
-		ConnectionFile: "/tmp/kernel.json",
-		Name:           "kernel-abc",
-		Image:          "my-image:latest",
-		Command:        []string{"python", "-m", "ipykernel_launcher", "-f", "/connection_file.json"},
-		WorkingDir:     "/home/me/project",
-		Env:            []string{"FOO=bar", "EMPTY="},
+		ConnectionFile:      "/tmp/kernel.json",
+		Name:                "kernel-abc",
+		Image:               "my-image:latest",
+		Command:             []string{"python", "-m", "ipykernel_launcher", "-f", "/connection_file.json"},
+		ContainerWorkingDir: "/workspace",
+		Volumes:             []bindMount{{Host: "/data", Container: "/data", Options: "ro"}},
+		Env:                 []string{"FOO=bar", "EMPTY="},
 		Ports: nat.PortMap{
 			"50001/tcp": {{HostIP: "127.0.0.1", HostPort: "50001"}},
 			"50002/tcp": {{HostIP: "127.0.0.1", HostPort: "50002"}},
@@ -34,9 +35,9 @@ func TestBuildCLIRunArgs(t *testing.T) {
 	for _, want := range []string{
 		"run -d --rm -t",
 		"--name kernel-abc",
-		"-w /kbox",
+		"-w /workspace",
 		"-v /tmp/kernel.json:/connection_file.json",
-		"-v /home/me/project:/kbox",
+		"-v /data:/data:ro",
 		"-e FOO=bar",
 		"-e EMPTY=",
 		"-p 127.0.0.1:50001:50001/tcp",
@@ -59,6 +60,11 @@ func TestBuildCLIRunArgs(t *testing.T) {
 	// Published ports must be options, not positional arguments.
 	if strings.Contains(strings.Join(args[imageIdx:], " "), "-p") {
 		t.Fatalf("port flags appear after the image: %v", args)
+	}
+
+	// The host working directory is never mounted implicitly.
+	if strings.Contains(joined, "/home/me/project") {
+		t.Fatalf("unexpected automatic project mount: %s", joined)
 	}
 
 	keepArgs := buildCLIRunArgs(spec, true)
@@ -177,6 +183,10 @@ func TestCLIClientConnectAndStop(t *testing.T) {
 	}
 	if id != "fake-container-id" {
 		t.Fatalf("unexpected container ID: %q", id)
+	}
+
+	if mounts := client.DirectoryMounts(); len(mounts) != 0 {
+		t.Fatalf("no directory should be mounted implicitly: %+v", mounts)
 	}
 
 	updated, err := os.ReadFile(connectionFile)

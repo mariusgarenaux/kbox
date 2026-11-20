@@ -18,7 +18,7 @@ Or re-compile the project :
 ```bash
 git clone https://github.com/mariusgarenaux/kbox
 cd kbox/kbox
-go build -o kbox .
+go build -o ../dist/kbox .
 ```
 
 To build the release binaries for all supported platforms, run this from the repository root:
@@ -56,7 +56,7 @@ The image must exist in the engine you use. Both transports run from the same si
 An endpoint set explicitly through `DOCKER_HOST` or `CONTAINER_HOST` is never silently replaced by a local CLI: if it is unreachable, KBox reports the error.
 
 #### CLI transport
-Set `KBOX_TRANSPORT=cli` to always use the CLI. With `KBOX_RUNTIME=auto` the `podman` CLI is preferred; set `KBOX_RUNTIME=docker` if you want the `docker` CLI instead. The binary is looked up in `PATH`, which can be minimal for Jupyter started as a systemd service. Point KBox at `podman` or `docker` explicitly if needed:
+Pass `--transport cli` to `kbox run` (or set `KBOX_TRANSPORT=cli`) to always use the CLI. With the default `auto` runtime the `podman` CLI is preferred; pass `--runtime docker` (or set `KBOX_RUNTIME=docker`) if you want the `docker` CLI instead. The binary is looked up in `PATH`, which can be minimal for Jupyter started as a systemd service. Point KBox at `podman` or `docker` explicitly if needed:
 
 ```bash
 KBOX_PODMAN_BIN=/usr/bin/podman KBOX_TRANSPORT=cli ./kbox ...
@@ -65,17 +65,17 @@ KBOX_DOCKER_BIN=/usr/bin/docker KBOX_RUNTIME=docker KBOX_TRANSPORT=cli ./kbox ..
 
 On macOS and Windows the CLI still drives the Podman VM, so start it first with `podman machine start`. The VM must share the project directory and the Jupyter connection file (the home directory is shared by default).
 
-`podman run -d` returns as soon as the container is created, so a kernel that fails immediately (missing executable, unreadable connection file, SELinux denial) would otherwise look like a successful start. KBox checks the container state right after starting it and reports the exit code plus the last log lines if it is already gone. Because `--rm` removes such containers, set `KBOX_KEEP_CONTAINER=1` to keep the failed container, then inspect it:
+`podman run -d` returns as soon as the container is created, so a kernel that fails immediately (missing executable, unreadable connection file, SELinux denial) would otherwise look like a successful start. KBox checks the container state right after starting it and reports the exit code plus the last log lines if it is already gone. Because containers are auto-removed by default, pass `--no-rm` (or set `KBOX_KEEP_CONTAINER=1`) to keep the failed container, then inspect it:
 
 ```bash
-KBOX_KEEP_CONTAINER=1 KBOX_TRANSPORT=cli ./kbox start ...
+./kbox run --no-rm --transport cli ...
 podman logs <container-id>
 podman rm -f <container-id>
 ```
 
 On SELinux-enforcing systems (Fedora, RHEL), a bind-mounted project directory may be denied to the container. Relabel it on the host with `chcon -Rt container_file_t /path/to/project`, or add a custom SELinux policy. KBox does not pass `:z`/`:Z` because relabeling the user's working tree would be destructive.
 
-When a kernel starts, KBox auto-detects the runtime (Docker first, then Podman). Force a specific engine with `KBOX_RUNTIME=docker` or `KBOX_RUNTIME=podman`. Note that forcing an engine disables the fallback to the other one, including when it was pinned at install time with `--runner`.
+When a kernel starts, KBox auto-detects the runtime (Docker first, then Podman). Force a specific engine with `--runtime docker` / `--runtime podman` or `KBOX_RUNTIME=...`. Note that forcing an engine disables the fallback to the other one, including when it was pinned at install time with `--runner`.
 
 If no engine is found, set `DOCKER_HOST` or `CONTAINER_HOST` explicitly, e.g. on macOS: `DOCKER_HOST=unix://$HOME/.docker/run/docker.sock`.
 
@@ -118,12 +118,12 @@ To install a built-in kernel:
 ./kbox install my-python-env:latest python3 kbox-py3.13
 ```
 
-Pass `--runner` to pin the engine for that kernel. The choice is written as `KBOX_RUNTIME` in the generated `kernel.json`, which is useful when both Docker and Podman are installed or when Jupyter does not inherit your shell environment:
+Pass `--runner` to pin the engine for that kernel. The choice is written as a `--runtime` flag in the generated `kernel.json` argv and as `KBOX_RUNTIME` in its `env` block (fallback), which is useful when both Docker and Podman are installed or when Jupyter does not inherit your shell environment:
 ```bash
 ./kbox install --runner podman my-python-env:latest python3 kbox-py3.13
 ```
 
-When installing from an existing kernelspec directory, any environment variables defined in the original `kernel.json` are preserved in the newly created `kernel.json` (the one which calls KBox) and forwarded into the container by both the API and CLI transports. Variables whose names start with `KBOX_` are treated as KBox configuration and are not forwarded. If `--runner` is specified, it sets or overrides `KBOX_RUNTIME` in that environment.
+When installing from an existing kernelspec directory, any environment variables defined in the original `kernel.json` are preserved in the newly created `kernel.json` and turned into `-e KEY` flags, so both the API and CLI transports forward their current values into the container. Variables whose names start with `KBOX_` are treated as KBox configuration and are not forwarded; `KBOX_CONTAINER_WORKDIR`, `KBOX_RUNTIME`, `KBOX_TRANSPORT` and `KBOX_KEEP_CONTAINER` are translated into their corresponding flags. If `--runner` is specified, it sets or overrides `KBOX_RUNTIME` in that environment and takes precedence in the generated flags.
 
 > This will create a kernelspec that, when the kernel is started, will start the my-python-env:latest docker container. Inside this container, a ipython kernel will be started, with ZMQ ports forwarded outside of the container, towards the jupyter frontend that started the kernel.
 
@@ -135,7 +135,38 @@ If you have a specific kernel configuration on your disk, you can point KBox to 
 
 *Note: The Docker image must contain the necessary runtime and kernel package to support the kernel. See [python_dockerfile](./python_dockerfile/) and [ai_agent_dockerfile](./ai_agent_dockerfile/) for examples.*
 
-### 4. Verification
+`install` accepts the same container flags as `run` (`-v/--volume`, `-e/--env`, `-w/--workdir`, `--name`, `--rm/--no-rm`, `--runtime`, `--transport`) and bakes them into the generated `kernel.json` argv.
+
+### 4. Direct `run` usage
+
+`kbox run` mirrors the Docker/Podman CLI: options come before the two positional arguments, and everything after the delimiter is the kernel command. `kbox start` remains available as an alias for kernelspecs generated by earlier versions.
+
+```bash
+./kbox run [OPTIONS] <connection_file> <image> --argv <kernel command...>
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-v`, `--volume <host:container[:opts]>` | Bind mount (repeatable). The host working directory is never mounted automatically. |
+| `-e`, `--env <KEY[=VALUE]>` | Container variable (repeatable). A bare `KEY` takes the value from the `kbox run` environment; `KEY=VALUE` sets it directly. `KBOX_*` names are rejected because they configure KBox itself. |
+| `-w`, `--workdir <path>` | Kernel process working directory inside the container (default `/kbox`). Use `-v` to mount files there. |
+| `--name <name>` | Container name (default `kernel-<connection key>`). |
+| `--rm`, `--no-rm` | Auto-remove the container on exit (default) or keep it for inspection. |
+| `--runtime <docker\|podman\|auto>` | Container engine. |
+| `--transport <auto\|api\|cli>` | How KBox reaches the engine. |
+| `--argv`, `--cmd`, `--` | Separator before the kernel command. |
+
+Example:
+
+```bash
+./kbox run -v "$PWD/data:/data:ro" -e API_KEY -w /workspace --runtime podman \
+  ./kernel-connection.json my-python-env:latest \
+  --argv python -m ipykernel_launcher -f /connection_file.json
+```
+
+The connection file is still mounted automatically at `/connection_file.json`; every other host directory must be supplied with `-v`. All flags take precedence over the `KBOX_*` environment variables described below; the variables remain as a fallback for kernelspecs generated by older KBox versions.
+
+### 5. Verification
 Verify that the new kernel is installed:
 ```bash
 jupyter kernelspec list
@@ -151,8 +182,19 @@ kbox-py3.13    /Users/mgg/Library/Jupyter/kernels/kbox-py3.13
 Once installed, simply select the `kbox-` kernel from your Jupyter dropdown. KBox will launch an instance of the specified Docker image and bridge the communication between the notebook and the container.
 
 **Key Features:**
-- **Working Directory**: The directory where the KBox kernel is started is automatically mounted into the container, providing easy access to local datasets and files.
+- **Working Directory**: The kernel process runs in the container directory set with `-w` (default `/kbox`). Mount your project or datasets explicitly with `-v` when installing the kernel.
 - **Host Independence**: KBox manages the bridge between the host and the container, allowing you to use images that may have different OS requirements than your host.
+
+### Container Working Directory
+The kernel process runs from `/kbox` by default. Pass `-w /workspace` to `kbox run` to change that directory, or set `KBOX_CONTAINER_WORKDIR` as a fallback, for example in the generated `kernel.json`:
+
+```json
+"env": {
+  "KBOX_CONTAINER_WORKDIR": "/workspace"
+}
+```
+
+You can also add it to the original kernelspec's `env` before running `kbox install`; KBox then generates the `-w` flag and keeps the variable as a fallback. The path cannot be `/` or conflict with `/connection_file.json`. `-w` only selects the process directory: use `-v /host/path:/kbox` (or your chosen directory) to make host files available there.
 
 ### Kernel Network Exposure
 On native Linux, KBox publishes the kernel's ZMQ ports on `127.0.0.1` only, so the kernel is not reachable from other machines. On macOS, Windows, and Docker Desktop (including Docker Desktop for Linux) the ports are published on `0.0.0.0`, because the Docker VM only forwards ports bound that way. Set `KBOX_PORT_BIND_HOST` to override the bind address, e.g. `KBOX_PORT_BIND_HOST=0.0.0.0` to reach a Linux kernel from another host.

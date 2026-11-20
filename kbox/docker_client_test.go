@@ -111,22 +111,28 @@ func newTestAPIClient(t *testing.T, handler http.HandlerFunc) *KBoxClient {
 	}
 }
 
-func TestAPIConnectKBoxForwardsEnv(t *testing.T) {
+func TestAPIConnectKBoxContainerConfig(t *testing.T) {
 	t.Setenv("KBOX_PORT_BIND_HOST", "127.0.0.1")
 	t.Setenv(envForward, `["FOO"]`)
 	t.Setenv("FOO", "bar")
+	t.Setenv(envContainerWorkdir, "/workspace")
 
-	envCh := make(chan []string, 1)
+	type createConfig struct {
+		Env        []string
+		WorkingDir string
+		HostConfig struct {
+			Binds []string
+		}
+	}
+	configCh := make(chan createConfig, 1)
 	k := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/containers/create"):
-			var req struct {
-				Env []string
-			}
+			var req createConfig
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Errorf("cannot decode container config: %v", err)
 			}
-			envCh <- req.Env
+			configCh <- req
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprint(w, `{"Id":"abc123"}`)
@@ -144,9 +150,92 @@ func TestAPIConnectKBoxForwardsEnv(t *testing.T) {
 	if _, err := k.ConnectKBox(writeConnectionFile(t, t.TempDir()), "my-image:latest", []string{"python"}); err != nil {
 		t.Fatalf("ConnectKBox returned error: %v", err)
 	}
-	containerEnv := <-envCh
-	if len(containerEnv) != 1 || containerEnv[0] != "FOO=bar" {
-		t.Fatalf("container did not receive the forwarded environment: %v", containerEnv)
+	config := <-configCh
+	if len(config.Env) != 1 || config.Env[0] != "FOO=bar" {
+		t.Fatalf("container did not receive the forwarded environment: %v", config.Env)
+	}
+	if config.WorkingDir != "/workspace" {
+		t.Fatalf("unexpected container working directory: %q", config.WorkingDir)
+	}
+	joined := strings.Join(config.HostConfig.Binds, " ")
+	if strings.Contains(joined, ":/workspace") {
+		t.Fatalf("working directory should not be mounted implicitly: %v", config.HostConfig.Binds)
+	}
+	if mounts := k.DirectoryMounts(); len(mounts) != 0 {
+		t.Fatalf("no directory should be mounted implicitly: %+v", mounts)
+	}
+}
+
+func TestAPIConnectKBoxWithFlags(t *testing.T) {
+	t.Setenv("KBOX_PORT_BIND_HOST", "127.0.0.1")
+	t.Setenv(envForward, `["FOO"]`)
+	t.Setenv("FOO", "from-env")
+	t.Setenv("BAR", "from-host")
+
+	type createConfig struct {
+		Env        []string
+		WorkingDir string
+		HostConfig struct {
+			Binds      []string
+			AutoRemove bool
+		}
+	}
+	configCh := make(chan createConfig, 1)
+	k := newTestAPIClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/create"):
+			var req createConfig
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("cannot decode container config: %v", err)
+			}
+			configCh <- req
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"Id":"abc123"}`)
+		case strings.HasSuffix(r.URL.Path, "/containers/abc123/start"):
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/containers/abc123/json"):
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"State":{"Running":true,"ExitCode":0}}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+
+	keep := false
+	if _, err := k.ConnectKBoxWith(startRequest{
+		ConnectionFile: writeConnectionFile(t, t.TempDir()),
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+		Env:            []string{"FOO=flag", "BAR"},
+		Workdir:        "/workspace",
+		Name:           "custom-kernel",
+		Keep:           &keep,
+		Volumes:        []bindMount{{Host: "/extra", Container: "/extra", Options: "ro"}},
+	}); err != nil {
+		t.Fatalf("ConnectKBoxWith returned error: %v", err)
+	}
+
+	config := <-configCh
+	if strings.Join(config.Env, ",") != "BAR=from-host,FOO=flag" {
+		t.Fatalf("unexpected environment: %v", config.Env)
+	}
+	if config.WorkingDir != "/workspace" || !config.HostConfig.AutoRemove {
+		t.Fatalf("unexpected container config: %+v", config)
+	}
+	binds := strings.Join(config.HostConfig.Binds, " ")
+	for _, want := range []string{":/connection_file.json", "/extra:/extra:ro"} {
+		if !strings.Contains(binds, want) {
+			t.Fatalf("binds missing %q: %v", want, config.HostConfig.Binds)
+		}
+	}
+	if strings.Contains(binds, ":/workspace") {
+		t.Fatalf("working directory should not be mounted implicitly: %v", config.HostConfig.Binds)
+	}
+	mounts := k.DirectoryMounts()
+	if len(mounts) != 1 || mounts[0].Container != "/extra" {
+		t.Fatalf("client did not report the extra mount: %+v", mounts)
 	}
 }
 

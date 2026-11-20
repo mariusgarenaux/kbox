@@ -32,6 +32,7 @@ type KBoxClient struct {
 	runtime RuntimeInfo
 	keep    bool
 	staged  map[string]string // container ID -> staged connection-file dir
+	mounts  []directoryMount
 }
 
 func newAPIClient(runtimeInfo RuntimeInfo) (*KBoxClient, error) {
@@ -63,6 +64,11 @@ func (k *KBoxClient) Runtime() RuntimeInfo {
 	return k.runtime
 }
 
+// DirectoryMounts reports the user directories exposed by the last start.
+func (k *KBoxClient) DirectoryMounts() []directoryMount {
+	return k.mounts
+}
+
 func (k *KBoxClient) ping(ctx context.Context) error {
 	_, err := k.cli.Ping(ctx)
 	return err
@@ -79,26 +85,36 @@ func (k *KBoxClient) StopContainer(containerID string) error {
 }
 
 func (k *KBoxClient) ConnectKBox(connectionFile string, dockerTag string, dockerRun []string) (string, error) {
-	spec, err := prepareKernelContainer(connectionFile, dockerTag, dockerRun, k.portBindHost(), containerOptions{
+	return k.ConnectKBoxWith(startRequest{
+		ConnectionFile: connectionFile,
+		Image:          dockerTag,
+		Command:        dockerRun,
+	})
+}
+
+func (k *KBoxClient) ConnectKBoxWith(req startRequest) (string, error) {
+	spec, err := prepareKernelContainer(req, k.portBindHost(), containerOptions{
 		StageConnectionFile: shouldStageConnectionFile(k.runtime.Kind),
 	})
 	if err != nil {
 		return "", err
 	}
 
+	keep := k.keep
+	if req.Keep != nil {
+		keep = *req.Keep
+	}
+
 	resp, err := k.cli.ContainerCreate(k.ctx, &container.Config{
 		Image:      spec.Image,
 		Cmd:        spec.Command,
 		Tty:        true,
-		WorkingDir: "/kbox",
+		WorkingDir: spec.ContainerWorkingDir,
 		Env:        spec.Env,
 	}, &container.HostConfig{
 		PortBindings: spec.Ports,
-		AutoRemove:   !k.keep,
-		Binds: []string{
-			fmt.Sprintf("%s:/connection_file.json", spec.ConnectionFile),
-			fmt.Sprintf("%s:/kbox", spec.WorkingDir),
-		},
+		AutoRemove:   !keep,
+		Binds:        spec.bindMounts(),
 	}, nil, nil, spec.Name)
 	if err != nil {
 		k.removeStaged(spec)
@@ -117,6 +133,7 @@ func (k *KBoxClient) ConnectKBox(connectionFile string, dockerTag string, docker
 	if spec.StagedDir != "" {
 		k.staged[resp.ID] = spec.StagedDir
 	}
+	k.mounts = spec.directoryMounts()
 	return resp.ID, nil
 }
 

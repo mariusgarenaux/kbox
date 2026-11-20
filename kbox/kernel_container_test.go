@@ -45,9 +45,11 @@ func TestPrepareKernelContainerStagesConnectionFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	spec, err := prepareKernelContainer(original, "my-image:latest", []string{"python"}, "0.0.0.0", containerOptions{
-		StageConnectionFile: true,
-	})
+	spec, err := prepareKernelContainer(startRequest{
+		ConnectionFile: original,
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+	}, "0.0.0.0", containerOptions{StageConnectionFile: true})
 	if err != nil {
 		t.Fatalf("prepareKernelContainer returned error: %v", err)
 	}
@@ -102,7 +104,11 @@ func TestPrepareKernelContainerStagesConnectionFile(t *testing.T) {
 func TestPrepareKernelContainerRewritesInPlace(t *testing.T) {
 	path := writeConnectionFile(t, t.TempDir())
 
-	spec, err := prepareKernelContainer(path, "my-image:latest", []string{"python"}, "127.0.0.1", containerOptions{})
+	spec, err := prepareKernelContainer(startRequest{
+		ConnectionFile: path,
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+	}, "127.0.0.1", containerOptions{})
 	if err != nil {
 		t.Fatalf("prepareKernelContainer returned error: %v", err)
 	}
@@ -123,6 +129,87 @@ func TestPrepareKernelContainerRewritesInPlace(t *testing.T) {
 	}
 }
 
+func TestDirectoryMounts(t *testing.T) {
+	spec := &kernelContainer{
+		ContainerWorkingDir: "/kbox",
+		Volumes:             []bindMount{{Host: "/data", Container: "/workspace"}},
+	}
+	mounts := spec.directoryMounts()
+	if len(mounts) != 1 || mounts[0].Host != "/data" || mounts[0].Container != "/workspace" {
+		t.Fatalf("unexpected mounts: %+v", mounts)
+	}
+}
+
+func TestNoImplicitWorkingDirectoryMount(t *testing.T) {
+	spec, err := prepareKernelContainer(startRequest{
+		ConnectionFile: writeConnectionFile(t, t.TempDir()),
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+	}, "127.0.0.1", containerOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	binds := spec.bindMounts()
+	if len(binds) != 1 || !strings.HasSuffix(binds[0], ":/connection_file.json") {
+		t.Fatalf("only the connection file should be mounted: %v", binds)
+	}
+	if mounts := spec.directoryMounts(); len(mounts) != 0 {
+		t.Fatalf("no directory should be mounted implicitly: %+v", mounts)
+	}
+}
+
+func TestContainerWorkdir(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{name: "default", value: "", want: defaultContainerWorkdir},
+		{name: "custom", value: "/workspace/", want: "/workspace"},
+		{name: "relative", value: "workspace", wantErr: true},
+		{name: "root", value: "/", wantErr: true},
+		{name: "connection file", value: "/connection_file.json", wantErr: true},
+		{name: "under connection file", value: "/connection_file.json/data", wantErr: true},
+		{name: "colon", value: "/work:space", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envContainerWorkdir, tc.value)
+			got, err := containerWorkdir(os.Getenv)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("containerWorkdir(%q) = %q, want %q", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrepareKernelContainerUsesContainerWorkdir(t *testing.T) {
+	t.Setenv(envContainerWorkdir, "/workspace")
+
+	spec, err := prepareKernelContainer(startRequest{
+		ConnectionFile: writeConnectionFile(t, t.TempDir()),
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+	}, "127.0.0.1", containerOptions{})
+	if err != nil {
+		t.Fatalf("prepareKernelContainer returned error: %v", err)
+	}
+	if spec.ContainerWorkingDir != "/workspace" {
+		t.Fatalf("unexpected container working directory: %q", spec.ContainerWorkingDir)
+	}
+}
+
 func TestPrepareKernelContainerMakesConnectionFileReadable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix file modes")
@@ -133,7 +220,11 @@ func TestPrepareKernelContainerMakesConnectionFileReadable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := prepareKernelContainer(path, "my-image:latest", []string{"python"}, "127.0.0.1", containerOptions{}); err != nil {
+	if _, err := prepareKernelContainer(startRequest{
+		ConnectionFile: path,
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+	}, "127.0.0.1", containerOptions{}); err != nil {
 		t.Fatalf("prepareKernelContainer returned error: %v", err)
 	}
 
@@ -181,7 +272,11 @@ func TestPrepareKernelContainerForwardsEnv(t *testing.T) {
 	t.Setenv(envForward, `["FOO"]`)
 	t.Setenv("FOO", "bar")
 
-	spec, err := prepareKernelContainer(writeConnectionFile(t, t.TempDir()), "my-image:latest", []string{"python"}, "127.0.0.1", containerOptions{})
+	spec, err := prepareKernelContainer(startRequest{
+		ConnectionFile: writeConnectionFile(t, t.TempDir()),
+		Image:          "my-image:latest",
+		Command:        []string{"python"},
+	}, "127.0.0.1", containerOptions{})
 	if err != nil {
 		t.Fatalf("prepareKernelContainer returned error: %v", err)
 	}

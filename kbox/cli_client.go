@@ -34,6 +34,7 @@ type CLIClient struct {
 	runtime RuntimeInfo
 	keep    bool
 	staged  map[string]string // container ID -> staged connection-file dir
+	mounts  []directoryMount
 }
 
 func newCLIClient(bin string, path string, info RuntimeInfo) *CLIClient {
@@ -50,7 +51,11 @@ func newCLIClient(bin string, path string, info RuntimeInfo) *CLIClient {
 // keepContainerRequested disables --rm so a container that immediately dies
 // can still be inspected with the engine CLI.
 func keepContainerRequested() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(envKeepContainer))) {
+	return keepContainerValue(os.Getenv(envKeepContainer))
+}
+
+func keepContainerValue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
 		return true
 	default:
@@ -60,6 +65,11 @@ func keepContainerRequested() bool {
 
 func (c *CLIClient) Runtime() RuntimeInfo {
 	return c.runtime
+}
+
+// DirectoryMounts reports the user directories exposed by the last start.
+func (c *CLIClient) DirectoryMounts() []directoryMount {
+	return c.mounts
 }
 
 func engineBinaryName(kind RuntimeKind) string {
@@ -135,14 +145,26 @@ func newCLIClientForRequested(requested RuntimeKind) (KernelClient, error) {
 }
 
 func (c *CLIClient) ConnectKBox(connectionFile string, image string, command []string) (string, error) {
-	spec, err := prepareKernelContainer(connectionFile, image, command, c.portBindHost(), containerOptions{
+	return c.ConnectKBoxWith(startRequest{
+		ConnectionFile: connectionFile,
+		Image:          image,
+		Command:        command,
+	})
+}
+
+func (c *CLIClient) ConnectKBoxWith(req startRequest) (string, error) {
+	spec, err := prepareKernelContainer(req, c.portBindHost(), containerOptions{
 		StageConnectionFile: shouldStageConnectionFile(c.runtime.Kind),
 	})
 	if err != nil {
 		return "", err
 	}
 
-	cmd := exec.CommandContext(c.ctx, c.path, buildCLIRunArgs(spec, c.keep)...)
+	keep := c.keep
+	if req.Keep != nil {
+		keep = *req.Keep
+	}
+	cmd := exec.CommandContext(c.ctx, c.path, buildCLIRunArgs(spec, keep)...)
 	cmd.Env = cliCommandEnv()
 
 	var stderr bytes.Buffer
@@ -175,6 +197,7 @@ func (c *CLIClient) ConnectKBox(connectionFile string, image string, command []s
 	if spec.StagedDir != "" {
 		c.staged[id] = spec.StagedDir
 	}
+	c.mounts = spec.directoryMounts()
 	return id, nil
 }
 
@@ -336,10 +359,11 @@ func buildCLIRunArgs(spec *kernelContainer, keep bool) []string {
 	args = append(args,
 		"-t",
 		"--name", spec.Name,
-		"-w", "/kbox",
-		"-v", spec.ConnectionFile+":/connection_file.json",
-		"-v", spec.WorkingDir+":/kbox",
+		"-w", spec.ContainerWorkingDir,
 	)
+	for _, mount := range spec.bindMounts() {
+		args = append(args, "-v", mount)
+	}
 	for _, entry := range spec.Env {
 		args = append(args, "-e", entry)
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,26 +12,60 @@ import (
 	"github.com/docker/go-connections/nat"
 )
 
-// envForward lists the variables taken from the original kernel.json that must
-// be passed into the container. It is written by `kbox install` so `kbox start`
-// does not have to guess which host variables the user wanted.
-const envForward = "KBOX_FORWARD_ENV"
+const (
+	// envForward lists the variables taken from the original kernel.json that
+	// must be passed into the container. It is written by `kbox install` so
+	// `kbox run` does not have to guess which host variables the user wanted.
+	envForward = "KBOX_FORWARD_ENV"
+
+	// envContainerWorkdir selects the container path where the project
+	// directory is mounted. It defaults to /kbox.
+	envContainerWorkdir     = "KBOX_CONTAINER_WORKDIR"
+	defaultContainerWorkdir = "/kbox"
+)
 
 // kernelContainer is the engine-neutral description of a kernel container.
 // Both the API and CLI transports build from this.
 type kernelContainer struct {
-	ConnectionFile string
-	Name           string
-	Image          string
-	Command        []string
-	WorkingDir     string
-	Ports          nat.PortMap
-	Env            []string // KEY=VALUE pairs forwarded into the container
+	ConnectionFile      string
+	Name                string
+	Image               string
+	Command             []string
+	ContainerWorkingDir string // process working directory inside the container
+	Volumes             []bindMount
+	Ports               nat.PortMap
+	Env                 []string // KEY=VALUE pairs forwarded into the container
 
 	// StagedDir is set when the connection file was copied into a directory
 	// that the container engine can see. It is removed when the container
 	// stops.
 	StagedDir string
+}
+
+// directoryMount is a host directory exposed inside the container.
+type directoryMount struct {
+	Host      string
+	Container string
+}
+
+// bindMounts is the single source of truth for both transports: the connection
+// file plus the mounts explicitly requested with -v. The host working directory
+// is never mounted automatically.
+func (s *kernelContainer) bindMounts() []string {
+	mounts := []string{s.ConnectionFile + ":/connection_file.json"}
+	for _, volume := range s.Volumes {
+		mounts = append(mounts, volume.String())
+	}
+	return mounts
+}
+
+// directoryMounts lists the directories explicitly bind-mounted by the user.
+func (s *kernelContainer) directoryMounts() []directoryMount {
+	mounts := make([]directoryMount, 0, len(s.Volumes))
+	for _, volume := range s.Volumes {
+		mounts = append(mounts, directoryMount{Host: volume.Host, Container: volume.Container})
+	}
+	return mounts
 }
 
 // containerOptions controls engine-specific preparation.
@@ -47,15 +82,25 @@ type containerOptions struct {
 }
 
 // prepareKernelContainer rewrites the connection file for container access and
-// resolves the container name, mounts and published ports.
-func prepareKernelContainer(connectionFile string, image string, command []string, hostIP string, opts containerOptions) (*kernelContainer, error) {
+// resolves the container name, mounts and published ports. Flags in req take
+// precedence over the KBOX_* environment fallback.
+func prepareKernelContainer(req startRequest, hostIP string, opts containerOptions) (*kernelContainer, error) {
 	// Ensure connectionFile is an absolute path.
-	absConnFile, err := filepath.Abs(connectionFile)
+	absConnFile, err := filepath.Abs(req.ConnectionFile)
 	if err != nil {
 		return nil, fmt.Errorf("error resolving absolute path for connection file: %w", err)
 	}
 
-	env, err := forwardedContainerEnv(os.Getenv, os.LookupEnv)
+	autoEnv, err := forwardedContainerEnv(os.Getenv, os.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
+	env, err := mergeContainerEnv(autoEnv, req.Env, os.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
+
+	workdir, err := containerWorkdirWith(req.Workdir, os.Getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +115,22 @@ func prepareKernelContainer(connectionFile string, image string, command []strin
 		return nil, fmt.Errorf("error parsing JSON: %w", err)
 	}
 
+	key := fmt.Sprintf("%v", config["key"])
+	if key == "<nil>" {
+		key = "kbox-kernel"
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "kernel-" + key
+	} else if err := validateContainerName(name); err != nil {
+		return nil, err
+	}
+
+	ports, err := buildPortBindings(config, hostIP)
+	if err != nil {
+		return nil, err
+	}
+
 	// The kernel must bind all interfaces inside the container so the
 	// published host ports can reach it (required on macOS/Windows).
 	config["ip"] = "0.0.0.0"
@@ -77,6 +138,8 @@ func prepareKernelContainer(connectionFile string, image string, command []strin
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling JSON: %w", err)
 	}
+
+	volumes := append([]bindMount{}, req.Volumes...)
 
 	mountedFile := absConnFile
 	var stagedDir string
@@ -91,38 +154,59 @@ func prepareKernelContainer(connectionFile string, image string, command []strin
 		return nil, fmt.Errorf("error writing connection file: %w", err)
 	}
 
-	key := fmt.Sprintf("%v", config["key"])
-	if key == "<nil>" {
-		key = "kbox-kernel"
-	}
-
-	ports, err := buildPortBindings(config, hostIP)
-	if err != nil {
-		if stagedDir != "" {
-			os.RemoveAll(stagedDir)
-		}
-		return nil, err
-	}
-
-	cwd, _ := os.Getwd()
-	if opts.StageConnectionFile {
-		// /tmp and /var are symlinks to /private on macOS. Podman machine
-		// shares the resolved path, so mount that one.
-		if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
-			cwd = resolved
-		}
-	}
-
 	return &kernelContainer{
-		ConnectionFile: mountedFile,
-		Name:           "kernel-" + key,
-		Image:          image,
-		Command:        command,
-		WorkingDir:     cwd,
-		Ports:          ports,
-		Env:            env,
-		StagedDir:      stagedDir,
+		ConnectionFile:      mountedFile,
+		Name:                name,
+		Image:               req.Image,
+		Command:             req.Command,
+		ContainerWorkingDir: workdir,
+		Volumes:             volumes,
+		Ports:               ports,
+		Env:                 env,
+		StagedDir:           stagedDir,
 	}, nil
+}
+
+// containerWorkdir resolves the kernel process's working directory inside the
+// container. A -w flag wins over KBOX_CONTAINER_WORKDIR from the kernelspec env;
+// the host directory is not mounted unless the user supplies -v.
+func containerWorkdir(getenv func(string) string) (string, error) {
+	return containerWorkdirWith("", getenv)
+}
+
+func containerWorkdirWith(flag string, getenv func(string) string) (string, error) {
+	value := strings.TrimSpace(flag)
+	if value == "" {
+		value = strings.TrimSpace(getenv(envContainerWorkdir))
+	}
+	if value == "" {
+		return defaultContainerWorkdir, nil
+	}
+
+	if !path.IsAbs(value) {
+		return "", fmt.Errorf("invalid %s=%q: expected an absolute path inside the container", envContainerWorkdir, value)
+	}
+
+	cleaned := path.Clean(value)
+	if err := validateContainerPath(cleaned); err != nil {
+		return "", fmt.Errorf("invalid %s=%q: %s", envContainerWorkdir, value, err)
+	}
+	return cleaned, nil
+}
+
+// validateContainerPath rejects mount targets that would shadow kbox's own
+// connection-file mount or make the bind specification ambiguous.
+func validateContainerPath(cleaned string) error {
+	if cleaned == "/" {
+		return fmt.Errorf("the container root cannot be used")
+	}
+	if cleaned == "/connection_file.json" || strings.HasPrefix(cleaned, "/connection_file.json/") {
+		return fmt.Errorf("it conflicts with the connection file mount")
+	}
+	if strings.HasPrefix(cleaned, "/") && strings.Contains(cleaned, ":") {
+		return fmt.Errorf("':' is not allowed in a bind mount path")
+	}
+	return nil
 }
 
 // isKBoxEnv reports whether a variable configures kbox itself. Those variables
